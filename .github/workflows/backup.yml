@@ -1,0 +1,76 @@
+name: Encrypted database backup
+
+# Started every 15 minutes by an external dispatcher (GitHub's own schedule can start hours late), or by hand.
+on:
+  workflow_dispatch:
+
+# Backups are stored as release assets of the PRIVATE store repository named by the BACKUP_REPO secret, written with a
+# fine-grained token scoped to that repository only. Nothing is written to this public repository. Environment
+# identifiers (project URLs, the store repository) are secrets, so they are masked in the public run logs.
+permissions:
+  contents: read
+
+concurrency:
+  group: backup-${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: ubuntu-24.04
+    # Below the 15-minute dispatch interval so runs never overlap (successful runs take <= 4 minutes).
+    timeout-minutes: 14
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [prod, staging]
+    steps:
+      # Secret values are masked whole; also mask the parts that can appear on their own (project ref, host,
+      # store repository name) in any later output of this job.
+      - name: Mask environment identifiers
+        env:
+          PROD_SUPABASE_URL: ${{ secrets.PROD_SUPABASE_URL }}
+          STAGING_SUPABASE_URL: ${{ secrets.STAGING_SUPABASE_URL }}
+          BACKUP_REPO: ${{ secrets.BACKUP_REPO }}
+        run: |
+          for url in "$PROD_SUPABASE_URL" "$STAGING_SUPABASE_URL"; do
+            host="${url#https://}"; host="${host%%/*}"
+            if [[ -n "$host" ]]; then echo "::add-mask::$host"; echo "::add-mask::${host%%.*}"; fi
+          done
+          if [[ -n "$BACKUP_REPO" ]]; then echo "::add-mask::${BACKUP_REPO#*/}"; fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install PostgreSQL 17 client and age
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-common age
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y >/dev/null
+          sudo apt-get install -y -qq postgresql-client-17
+      - name: Export, encrypt, store, verify
+        env:
+          BACKUP_ENV: ${{ matrix.target }}
+          PROD_DATABASE_URL: ${{ secrets.PROD_BACKUP_DATABASE_URL }}
+          STAGING_DATABASE_URL: ${{ secrets.STAGING_BACKUP_DATABASE_URL }}
+          # Independent recovery recipient (Drive identity + owner passphrase) and historical recipient.
+          AGE_RECIPIENTS: ${{ vars.BACKUP_AGE_RECIPIENTS }}
+          BACKUP_REPO: ${{ secrets.BACKUP_REPO }}
+          GH_TOKEN: ${{ secrets.BACKUP_STORE_TOKEN }}
+          RETENTION_DAYS: '30'
+          BACKUP_RECEIPT: ${{ runner.temp }}/database-receipt.json
+        run: bash backup.sh
+      # Every run: a new media archive only when the object set changed, then the pilot recovery receipt.
+      - name: Encrypted media snapshot and recovery receipt
+        env:
+          BACKUP_ENV: ${{ matrix.target }}
+          PROD_DATABASE_URL: ${{ secrets.PROD_BACKUP_DATABASE_URL }}
+          STAGING_DATABASE_URL: ${{ secrets.STAGING_BACKUP_DATABASE_URL }}
+          PROD_SUPABASE_URL: ${{ secrets.PROD_SUPABASE_URL }}
+          STAGING_SUPABASE_URL: ${{ secrets.STAGING_SUPABASE_URL }}
+          PROD_SERVICE_ROLE_KEY: ${{ secrets.PROD_MEDIA_SERVICE_ROLE_KEY }}
+          STAGING_SERVICE_ROLE_KEY: ${{ secrets.STAGING_MEDIA_SERVICE_ROLE_KEY }}
+          AGE_RECIPIENTS: ${{ vars.BACKUP_AGE_RECIPIENTS }}
+          BACKUP_REPO: ${{ secrets.BACKUP_REPO }}
+          GH_TOKEN: ${{ secrets.BACKUP_STORE_TOKEN }}
+          RETENTION_DAYS: '30'
+          BACKUP_RECEIPT: ${{ runner.temp }}/database-receipt.json
+        run: node media-backup.mjs
